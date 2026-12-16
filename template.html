@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>你画我猜 · 离线画板</title>
+<style>
+*{box-sizing:border-box}body{background:#f6f4ed;color:#192e30;font:16px "Microsoft YaHei",sans-serif;margin:auto;width:min(960px,92%);padding:5vh 0}
+header,footer,.tools,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.logo{background:#ffce59;padding:8px 14px;border:2px solid;border-radius:60% 44%;transform:rotate(-5deg);display:inline-block;margin-right:14px}
+main{display:grid;grid-template-columns:1.35fr 1fr;gap:5%;align-items:center;margin:30px 0}
+canvas{display:block;width:100%;aspect-ratio:1;background:white radial-gradient(#d8dfdd 1px,transparent 1px) 0 0/22px 22px;touch-action:none;border:2px solid #192e30;border-radius:22px;cursor:crosshair;box-shadow:0 5px #192e30}
+.tools{margin-top:20px}button{background:transparent;border:1px solid;border-radius:12px;padding:10px 20px;font:inherit;cursor:pointer;color:inherit}button:last-child{background:#192e30;color:white}button:hover{opacity:.76}
+small,footer,p{font-size:14px;color:#526966;line-height:1.8}h1{font-size:clamp(26px,4vw,42px);margin:10px 0 20px}h2{font-size:16px;margin-top:32px;border-top:1px solid #c9d0cb;padding-top:24px}
+.tag{display:inline-block;border-radius:9px;background:#e3eae3;padding:7px 12px;margin:4px 6px 4px 0}
+.track{height:10px;border-radius:8px;background:#dfe6df;margin:9px 0 18px;overflow:hidden}.track div{height:100%;background:#148576}
+footer{border-top:1px solid #c9d0cb;padding-top:14px;flex-wrap:wrap}a{color:inherit}
+@media(max-width:680px){main{display:block}section{margin-top:26px}body{padding-top:20px}header small{font-size:12px}}
+</style>
+<header><b><span class="logo">✎</span>你画我猜</b><small>● 本地识别　 CNN / 10 类</small></header>
+<main>
+<div><canvas width="560" height="560" aria-label="简笔画画板"></canvas>
+<div class="tools"><small>松开鼠标就能看结果</small><button id="undo">撤销</button><button id="clear">清空</button></div></div>
+<section><small>AI 的前三个猜测</small><h1 id="guess">来画一笔吧！</h1>
+<div id="results" aria-live="polite"></div>
+<h2>从这 10 种里挑一个画</h2><div id="tags"></div>
+<p>画一个物体，尽量画大些。模型只认识这十类，画其他东西时也会从中猜一个。</p></section>
+</main>
+<footer><span>画作只在本机处理</span><a href="https://github.com/googlecreativelab/quickdraw-dataset">训练数据 · Google Quick, Draw! / CC BY 4.0</a></footer>
+<script>
+const weights = WEIGHTS_HERE;
+const names = ["苹果","自行车","猫","鱼","房子","星星","雨伞","飞机","汽车","花朵"];
+const board = document.querySelector("canvas");
+const ctx = board.getContext("2d");
+const strokes = [];
+let drawing = false;
+for (const name of names) document.querySelector("#tags").innerHTML += '<span class="tag">'+name+'</span>';
+
+function block(input, size, channels, filters, kernel, bias) {
+    const half = size / 2;
+    const output = new Float32Array(filters * half * half);
+    for (let f=0; f<filters; f++) {
+        for (let y=0; y<size; y++) {
+            for (let x=0; x<size; x++) {
+                let sum = bias[f];
+                for (let c=0; c<channels; c++) {
+                    let k = (f*channels+c)*9;
+                    for (let j=y-1; j<=y+1; j++) {
+                        for (let i=x-1; i<=x+1; i++) {
+                            if (j>=0 && j<size && i>=0 && i<size)
+                                sum += kernel[k]*input[(c*size+j)*size+i];
+                            k++;
+                        }
+                    }
+                }
+                const pos = (f*half+Math.floor(y/2))*half+Math.floor(x/2);
+                output[pos] = Math.max(output[pos],sum);
+            }
+        }
+    }
+    return output;
+}
+function predict(pixels) {
+    const first = block(pixels,28,1,8,weights[0],weights[1]);
+    const features = block(first,14,8,16,weights[2],weights[3]);
+    const scores = [];
+    let total = 0;
+    for (let i=0; i<10; i++) {
+        let sum = weights[5][i];
+        for (let j=0; j<784; j++) sum += features[j]*weights[4][i*784+j];
+        const value = Math.exp(sum);
+        total += value;
+        scores.push({name:names[i],value});
+    }
+    for (const item of scores) item.value /= total;
+    scores.sort(function(a,b){return b.value-a.value});
+    return scores.slice(0,3);
+}
+function paint(context,stroke,width=16) {
+    context.beginPath();
+    context.moveTo(...stroke[0]);
+    for (const point of stroke) context.lineTo(...point);
+    context.strokeStyle="#192e30";
+    context.lineCap=context.lineJoin="round";
+    context.lineWidth=width;
+    context.stroke();
+}
+function refresh() {
+    ctx.clearRect(0,0,560,560);
+    let left=560,top=560,right=0,bottom=0;
+    for (const stroke of strokes) {
+        paint(ctx,stroke);
+        for (const [x,y] of stroke) {
+            left=Math.min(left,x); right=Math.max(right,x);
+            top=Math.min(top,y); bottom=Math.max(bottom,y);
+        }
+    }
+    const side = Math.max(right-left,bottom-top);
+    let guesses=[];
+    if (side>12) {
+        const mini=document.createElement("canvas");
+        mini.width=mini.height=28;
+        const pen=mini.getContext("2d");
+        pen.translate(14,14);
+        pen.scale(25/side,25/side);
+        pen.translate(-(left+right)/2,-(top+bottom)/2);
+        for (const stroke of strokes) paint(pen,stroke,side*1.65/25);
+        const rgba=pen.getImageData(0,0,28,28).data;
+        const pixels=[];
+        for (let i=3;i<rgba.length;i+=4) pixels.push(rgba[i]/255);
+        guesses=predict(pixels);
+    }
+    document.querySelector("#guess").textContent=guesses.length ? "我猜是"+guesses[0].name+"！" : "来画一笔吧！";
+    const results=document.querySelector("#results");
+    results.innerHTML="";
+    for (let i=0;i<3;i++) {
+        const item=guesses[i];
+        const percent=item ? (item.value*100).toFixed(1) : 0;
+        results.innerHTML+='<div class="row"><b>'+(item ? item.name : '—')+'</b>'+percent+'%</div><div class="track"><div style="width:'+percent+'%"></div></div>';
+    }
+}
+function point(event) {
+    const rect=board.getBoundingClientRect();
+    return [(event.clientX-rect.left)*560/rect.width,(event.clientY-rect.top)*560/rect.height];
+}
+board.onpointerdown=function(event) {
+    if (drawing || event.button!==0) return;
+    board.setPointerCapture(event.pointerId);
+    drawing=true;
+    strokes.push([point(event)]);
+};
+board.onpointermove=function(event) {
+    if (!drawing || !board.hasPointerCapture(event.pointerId)) return;
+    const stroke=strokes.at(-1);
+    stroke.push(point(event));
+    paint(ctx,stroke.slice(-2));
+};
+board.onlostpointercapture=function(){drawing=false;refresh()};
+document.querySelector("#undo").onclick=function(){strokes.pop();refresh()};
+document.querySelector("#clear").onclick=function(){strokes.length=0;refresh()};
+refresh();
+</script>
+</html>
+

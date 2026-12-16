@@ -1,0 +1,17 @@
+# Python 虚拟环境和缓存
+/.venv/
+__pycache__/
+*.pyc
+
+# 浏览器测试依赖
+node_modules/
+
+# 可重新下载的数据和已嵌入网页的模型参数
+/data/*.bin
+
+# 本地日志，保留 README 引用的实验记录
+*.log
+!/train.log
+*.err
+
+项目出处说明.md
