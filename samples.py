@@ -4,6 +4,14 @@ import subprocess
 
 classes = {"apple":"苹果","bicycle":"自行车","cat":"猫","fish":"鱼","house":"房子","star":"星星","umbrella":"雨伞","airplane":"飞机","car":"汽车","flower":"花朵"}
 
+classes.update({
+    "banana":"香蕉", "grapes":"葡萄", "strawberry":"草莓", "carrot":"胡萝卜",
+    "rabbit":"兔子", "butterfly":"蝴蝶", "bird":"鸟", "snail":"蜗牛",
+    "sun":"太阳", "moon":"月亮", "cloud":"云朵", "tree":"树",
+    "cup":"杯子", "scissors":"剪刀", "eyeglasses":"眼镜", "clock":"时钟",
+    "sailboat":"帆船", "key":"钥匙", "crown":"皇冠", "snowman":"雪人"
+})
+
 def download(name):
     path = Path("data") / (name + ".bin")
     if path.exists():

@@ -14,11 +14,12 @@ for name in classes:
 x = torch.tensor(np.stack(images)).float() / 255
 train = x[:, :3500].reshape(-1, 1, 28, 28)
 test = x[:, 3500:].reshape(-1, 1, 28, 28)
-labels = torch.arange(10).repeat_interleave(3500)
+count = len(classes)
+labels = torch.arange(count).repeat_interleave(3500)
 model = nn.Sequential(
     nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
     nn.Conv2d(8, 16, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-    nn.Flatten(), nn.Dropout(0.2), nn.Linear(784, 10))
+    nn.Flatten(), nn.Dropout(0.2), nn.Linear(784, count))
 optimizer = torch.optim.Adam(model.parameters(), lr=0.003)
 loss_fn = nn.CrossEntropyLoss()
 for epoch in range(7):
@@ -33,12 +34,16 @@ for epoch in range(7):
 model.eval()
 with torch.no_grad():
     scores = model(test)
-    actual = torch.arange(10).repeat_interleave(500)
+    actual = torch.arange(count).repeat_interleave(500)
     top = scores.topk(3).indices
-    correct = top[:,0] == actual
-    print("Top1", correct.sum().item(), "Top3", (top == actual[:,None]).sum().item(), "/ 5000")
-    for name, count in zip(classes, correct.reshape(10,500).sum(1)):
-        print(name, count.item(), "/ 500")
+    correct = top[:, 0] == actual
+    in_top3 = (top == actual[:, None]).any(1)
+    print("Top1", correct.sum().item(), "Top3", in_top3.sum().item(), "/", len(test))
+    hits = correct.reshape(count, 500).sum(1)
+    hits3 = in_top3.reshape(count, 500).sum(1)
+    print("Original10", hits[:10].sum().item(), hits3[:10].sum().item(), "/ 5000")
+    for name, first, three in zip(classes, hits, hits3):
+        print(name, first.item(), three.item(), "/ 500")
     weights = []
     for parameter in model.parameters():
         weights.append(parameter.flatten().tolist())
@@ -46,4 +51,5 @@ with torch.no_grad():
     template = Path("template.html")
     if template.exists():
         page = template.read_text(encoding="utf8").replace("WEIGHTS_HERE",json.dumps(weights))
+        page = page.replace("NAMES_HERE", json.dumps(list(classes.values()), ensure_ascii=False))
         Path("你画我猜.html").write_text(page, encoding="utf8")
