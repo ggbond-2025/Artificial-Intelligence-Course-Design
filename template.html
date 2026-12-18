@@ -31,7 +31,7 @@ video[hidden]+div small{display:none}
 <div class="tools"><button id="camera">开启摄像头</button><button id="undo">撤销</button><button id="clear">清空</button></div>
 <div class="feedback"><video muted playsinline hidden></video>
 <div><span id="hint" role="status">松开鼠标就能看结果</span>
-<small><br>拇指与食指捏合绘画，松开识别。<br>视频仅本机处理，不保存。</small></div></div></div>
+<small><br>拇指与食指捏合绘画，松开识别。<br>视频仅本机处理，不保存。<br><span id="fps"></span></small></div></div></div>
 <section><small>AI 的前三个猜测</small><h1 id="guess">来画一笔吧！</h1>
 <div id="results" aria-live="polite"></div>
 <h2>从这 <span class="count"></span> 种里挑一个画</h2><div id="tags"></div>
@@ -139,6 +139,7 @@ const camera = document.querySelector("#camera");
 const video = document.querySelector("video");
 const cursor = document.querySelector("#cursor");
 const hint = document.querySelector("#hint");
+const fps = document.querySelector("#fps");
 let session = null;
 let pointerId = null;
 
@@ -172,26 +173,132 @@ board.onlostpointercapture = function(event) {
 };
 
 let position = null;
-let changeFrames = 0;
+let pinchStart = null;
+let releasing = false;
+let lossTimer = null;
+const resumeMs = 140;
+const maxFrameAgeMs = 220;
 function resetHand() {
+    clearTimeout(lossTimer);
+    lossTimer = null;
     endStroke();
     position = null;
-    changeFrames = 0;
+    pinchStart = null;
+    releasing = false;
     cursor.hidden = true;
 }
 function isDrawing(ratio, wasDrawing) {
-    if (wasDrawing) return ratio < 0.5;
-    return ratio < 0.3;
+    return ratio < (wasDrawing ? 0.56 : 0.38);
+}
+
+function pinchRatio(hand, distance, palm) {
+    const gap = distance(4, 8);
+    if (!hand[0] || !hand[9]) return gap / palm;
+
+    // 握拳时指尖也会重叠。其余三指蜷缩且拇指收在食指根部时拒绝落笔。
+    const length = distance(0, 9);
+    const folded = [12,16,20].every(i => distance(0, i) < distance(0, i-2));
+    if (folded && distance(4, 5) < 0.46 * Math.max(length, palm)) return 1;
+
+    // 侧手时掌宽投影变窄。两指末节确实向内靠拢时，用掌长限制缩短幅度。
+    const joints = distance(3, 7);
+    const scale = gap < joints ? Math.max(palm, 0.78 * length) : palm;
+    if (!pinchStart) return gap / scale;
+    // 首帧必须明确捏合。仅在第二帧指尖相向、食指弯曲而中指展开时容忍定位误差。
+    const opposed = gap < .75*joints && gap < distance(4,7) && gap < distance(3,8);
+    const bent = distance(0,8) < 1.6*length && distance(0,12) > 1.1*distance(0,10);
+    return gap / scale * (opposed && bent ? .80 : 1);
 }
 
 function showHint(message) {
     if (hint.textContent !== message) hint.textContent = message;
 }
 
-function trackHand(hand, width, height) {
+function movePen(x, y, time, joint) {
+    if (!position) {
+        position = {x, y, rawX:x, rawY:y, lastVX:0, lastVY:0, mx:0, my:0, time, joint, samples:1};
+        return;
+    }
+    const dt = Math.max(12, time-position.time);
+    const dx = x-position.rawX, dy = y-position.rawY;
+    const jump = Math.hypot(dx,dy);
+    const previous = Math.hypot(position.lastVX,position.lastVY)*dt;
+    // 比较食指近端两个关节与指尖的移动，判断大跳点是否可信。
+    const hasJoint = joint && position.joint;
+    const mx = hasJoint ? joint.x-position.joint.x : dx;
+    const my = hasJoint ? joint.y-position.joint.y : dy;
+    const support = (dx*mx+dy*my)/Math.max(1,jump);
+    if (position.samples >= 4 && jump > Math.max(48,3*previous) &&
+        (!hasJoint || support < jump*0.35) && !position.suspect) {
+        // 极端跳点先冻结一次，避免先画尖刺再整板擦掉。
+        position.suspect = true;
+        return;
+    }
+    position.suspect = false;
+    const base = Math.min(.22,1-Math.exp(-dt/175));
+    // 多个食指关节一起平移时，当帧跟随这部分运动；指尖独自跳动时只缓慢修正。
+    // 关节位移仅用于相邻帧，不把笔尖固定在相对手掌的位置。
+    const travel = Math.hypot(mx,my);
+    const aligned = mx*position.mx+my*position.my > 0;
+    // 按二维位移判断指尖是否在动，避免逐轴截断斜线和转角。只转腕时不拖走指尖。
+    const supportRatio = Math.min(1,jump/Math.max(1,travel*.65));
+    const shared = hasJoint && dt < 120 ? supportRatio*Math.min(1,Math.max(0,(travel-2)/(aligned ? 4 : 7))) : 0;
+    function smooth(error, step, last, motion, priorMotion, olderMotion, axis) {
+        if (hasJoint) {
+            const common = motion*shared;
+            const remaining = error-common;
+            // 单独弯动食指时指根几乎不动，连续同向的指尖位移需尽快通过。
+            const bend = joint[axis]-position.joint[axis]-motion;
+            const moving = step*last>0 && step*remaining>0 && bend*step>0 && Math.abs(bend)>1;
+            const floor = moving ? .47 : base;
+            const gain = floor+(.78-floor)*Math.min(1,Math.max(0,(Math.abs(remaining)-12)/42));
+            return common + gain*remaining;
+        }
+        // 对反复变向的位移降权，连续同向的细小移动也能跟上。
+        const consistent = step*last > 0 && step*error > 0;
+        const travel = Math.abs(motion);
+        const steady = Math.min(1,Math.max(0,(travel-3)/12));
+        let gain = base + (.96-base)*steady;
+        if (motion*priorMotion>0 && motion*error>0) {
+            const signal = Math.abs(motion+priorMotion)/2;
+            gain = Math.max(gain, Math.min(.85,signal/8));
+        }
+        if (consistent && Math.abs(error)>4 && motion*step>0) gain = Math.max(gain,.58);
+        // 在两三帧内返回原处，通常是关键点震荡。
+        const net = Math.min(Math.abs(motion+priorMotion),Math.abs(motion+priorMotion+(olderMotion||0)));
+        if (net < Math.abs(motion)*.6 || Math.abs(step)>1.4*Math.abs(error)) gain = base;
+        if (Math.abs(error)>28) gain = Math.max(gain,.9);
+        return gain*error;
+    }
+    position.x += smooth(x-position.x,dx,position.lastVX,mx,position.mx,position.olderX,"tipX");
+    position.y += smooth(y-position.y,dy,position.lastVY,my,position.my,position.olderY,"tipY");
+    position.olderX = position.mx;
+    position.olderY = position.my;
+    position.mx = mx;
+    position.my = my;
+    position.lastVX = dx/dt;
+    position.lastVY = dy/dt;
+    position.rawX = x;
+    position.rawY = y;
+    position.joint = joint;
+    position.samples++;
+    position.time = time;
+}
+
+function trackHand(hand, width, height, time = performance.now()) {
+    // 时间取自视频帧。漏检期间停墨，只有在原笔迹附近恢复才允许续画。
     if (!hand) {
-        resetHand();
-        showHint("请将手放入预览框");
+        if (drawing && !releasing && time - position.time < resumeMs) {
+            if (lossTimer === null) {
+                lossTimer = setTimeout(() => {
+                    resetHand();
+                    showHint("请将手放入预览框");
+                }, resumeMs);
+            }
+        } else {
+            resetHand();
+            showHint("请将手放入预览框");
+        }
         return;
     }
     // 先换回视频像素，避免宽高比影响指尖距离和掌宽。
@@ -200,27 +307,63 @@ function trackHand(hand, width, height) {
     }
     const palm = distance(5, 17);
     const side = Math.min(width, height);
-    const x = (0.5 + (0.5-hand[8].x)*width/side) * board.width;
-    const y = (0.5 + (hand[8].y-0.5)*height/side) * board.height;
-    if (!(palm > 0 && x >= 0 && x <= board.width && y >= 0 && y <= board.height)) {
+    const u = 0.5 + (0.5-hand[8].x)*width/side;
+    const v = 0.5 + (hand[8].y-0.5)*height/side;
+    const ratio = pinchRatio(hand, distance, palm);
+    // 容忍预览框边缘少量抖动，真正离开画板时立即断笔。
+    if (!(palm > 0 && Number.isFinite(ratio) && u >= -0.025 && u <= 1.025 && v >= -0.025 && v <= 1.025)) {
         resetHand();
         showHint("请将手移回预览框中央");
         return;
     }
+    const x = Math.min(1, Math.max(0, u)) * board.width;
+    const y = Math.min(1, Math.max(0, v)) * board.height;
+    if (position && time - position.time > maxFrameAgeMs) resetHand();
+    if (lossTimer !== null || releasing) {
+        // 只在近期的运动方向上扩大续笔范围，停住或反向换位置时收紧。
+        const dx = x-position.rawX, dy = y-position.rawY;
+        const elapsed = time - position.time;
+        const moving = dx*position.lastVX + dy*position.lastVY > 0;
+        const travel = moving ? Math.hypot(position.lastVX,position.lastVY)*elapsed : 0;
+        const reach = Math.min(board.width*0.28, 32 + 1.4*travel);
+        if (Math.hypot(dx,dy) > reach || elapsed > resumeMs || !isDrawing(ratio, true)) resetHand();
+        clearTimeout(lossTimer);
+        lossTimer = null;
+        releasing = false;
+    }
 
-    // 指尖指数平滑。连续两帧确认状态改变，松开第一帧就暂停落墨。
-    if (!position) position = {x, y};
-    position.x += 0.55 * (x - position.x);
-    position.y += 0.55 * (y - position.y);
-    const pinch = isDrawing(distance(4, 8) / palm, drawing);
-    if (pinch === drawing) changeFrames = 0;
-    else changeFrames++;
-    if (changeFrames === 2) {
-        changeFrames = 0;
-        if (pinch) beginStroke(position.x, position.y);
-        else endStroke();
-    } else if (drawing && pinch) {
+    // 明确张开立即抬笔。临界帧只停墨，不能把松手的位置带入下一段。
+    const pinch = isDrawing(ratio, drawing);
+    if (drawing && !pinch) {
+        if (ratio < 0.85) {
+            releasing = true;
+            return;
+        }
+        resetHand();
+    }
+    const joint = hand[6] && hand[7] && {
+        x: -(hand[5].x+hand[6].x)*0.5*width*board.width/side,
+        y: (hand[5].y+hand[6].y)*0.5*height*board.height/side,
+        tipX: -hand[7].x*width*board.width/side,
+        tipY: hand[7].y*height*board.height/side
+    };
+    // 临界捏合反复出现时继续平滑悬停，只有确认落笔才从真实起点重新跟踪。
+    if (pinch && !drawing && pinchStart) {
+        position = null;
+        movePen(pinchStart.x,pinchStart.y,pinchStart.time,pinchStart.joint);
+    }
+    movePen(x,y,time,joint);
+    if (drawing) {
         appendPoint(position.x, position.y);
+    } else if (!pinch) {
+        pinchStart = null;
+    } else if (!pinchStart) {
+        pinchStart = {x, y, time, joint};
+    } else {
+        // 两帧确认后补回第一帧的起点，快速起笔也能画出首段。
+        beginStroke(pinchStart.x, pinchStart.y);
+        if (Math.hypot(x-pinchStart.x, y-pinchStart.y) > 2) appendPoint(position.x, position.y);
+        pinchStart = null;
     }
     cursor.hidden = false;
     cursor.style.left = position.x / board.width * 100 + "%";
@@ -234,6 +377,9 @@ function stopCamera(message) {
     if (!active) return;
     session = null;
     if (active.frame != null) video.cancelVideoFrameCallback(active.frame);
+    active.worker?.terminate();
+    clearTimeout(active.watchdog);
+    fps.textContent = "";
     if (active.stream) {
         for (const track of active.stream.getTracks()) track.stop();
     }
@@ -243,6 +389,137 @@ function stopCamera(message) {
     camera.textContent = "开启摄像头";
     hint.textContent = message || "松开鼠标就能看结果";
     if (active.model) active.model.close();
+}
+
+function startTracking(active) {
+    const options = {
+        baseOptions:{modelAssetPath:"./vendor/mediapipe/hand_landmarker.task"},
+        runningMode:"VIDEO", numHands:1, minTrackingConfidence:0.4
+    };
+    let latest = null, busy = false, backend = "", warmingGPU = false;
+    let since = performance.now(), previews = 0, detections = 0;
+
+    function receive(hand, width, height, time) {
+        // 首次 GPU 编译、切换标签或撤销后，不让积压的旧动作重新落笔。
+        if (time < active.acceptAfter) return;
+        if (performance.now() - time > maxFrameAgeMs) {
+            resetHand();
+            showHint("识别延迟较高，正在等待最新画面…");
+            return;
+        }
+        trackHand(hand, width, height, time);
+        detections++;
+    }
+    // 只传输一张在途图片。推理忙时只更新最新时间，结束后直接取当前画面。
+    async function sendLatest(worker) {
+        if (busy || latest === null) return;
+        const time = latest;
+        latest = null;
+        if (performance.now() - time > maxFrameAgeMs) return;
+        busy = true;
+        try {
+            const frame = await createImageBitmap(video);
+            if (session !== active || worker !== active.worker) {
+                frame.close();
+                return;
+            }
+            worker.postMessage({frame, time}, [frame]);
+            // 首次 GPU 推理可能需要较长时间编译着色器。后续帧仍按常规超时回退。
+            active.watchdog = setTimeout(() => recoverWorker(worker, backend === "GPU"),
+                warmingGPU ? 25000 : 10000);
+        } catch {
+            if (session === active && worker === active.worker) fallback();
+        }
+    }
+    function readFrame(time) {
+        if (session !== active) return;
+        active.frame = video.requestVideoFrameCallback(readFrame);
+        previews++;
+        const elapsed = time - since;
+        if (elapsed >= 1000) {
+            const rate = count => Math.round(count * 1000 / elapsed);
+            fps.textContent = `预览 ${rate(previews)} · 识别 ${rate(detections)} 帧/秒 · ${backend}`;
+            since = time;
+            previews = detections = 0;
+        }
+        if (active.worker) {
+            latest = time;
+            sendLatest(active.worker);
+        } else if (active.model) {
+            try {
+                const result = active.model.detectForVideo(video, time);
+                receive(result.landmarks[0], video.videoWidth, video.videoHeight, time);
+            } catch {
+                stopCamera("手部识别失败，请用鼠标绘画");
+            }
+        }
+    }
+    function ready(name) {
+        backend = name;
+        warmingGPU = name === "GPU";
+        showHint(warmingGPU ? "正在初始化 GPU，首次启动可能需要十几秒…" : "正在启动手部识别…");
+        since = performance.now();
+        previews = detections = 0;
+        active.frame = video.requestVideoFrameCallback(readFrame);
+    }
+    function disposeWorker() {
+        clearTimeout(active.watchdog);
+        active.worker?.terminate();
+        active.worker = null;
+        if (active.frame != null) video.cancelVideoFrameCallback(active.frame);
+        latest = null;
+        busy = false;
+        resetHand();
+    }
+    // 不支持后台推理的浏览器仍可使用原有的视频识别路径。
+    async function fallback() {
+        disposeWorker();
+        const path = "./vendor/mediapipe/";
+        try {
+            const {FilesetResolver, HandLandmarker} = await import(path + "vision_bundle.mjs");
+            const vision = await FilesetResolver.forVisionTasks(path + "wasm");
+            if (session !== active) return;
+            const model = await HandLandmarker.createFromOptions(vision, options);
+            if (session !== active) return model.close();
+            active.model = model;
+            ready("CPU");
+        } catch {
+            if (session === active) stopCamera("手部模型或预览加载失败，请用鼠标绘画");
+        }
+    }
+    function recoverWorker(worker, retryCPU) {
+        if (session !== active || active.worker !== worker) return;
+        if (!retryCPU) return fallback();
+        disposeWorker();
+        startWorker(false);
+    }
+    function startWorker(allowGPU) {
+        let worker;
+        try {
+            worker = new Worker("./hand-worker.js");
+        } catch {
+            return fallback();
+        }
+        active.worker = worker;
+        active.watchdog = setTimeout(() => recoverWorker(worker, allowGPU), 10000);
+        worker.onerror = () => recoverWorker(worker, false);
+        worker.onmessage = ({data}) => {
+            if (session !== active || active.worker !== worker) return;
+            clearTimeout(active.watchdog);
+            if (data.error) return recoverWorker(worker, allowGPU && data.delegate === "GPU");
+            if (data.ready) {
+                ready(data.ready);
+                return;
+            }
+            warmingGPU = false;
+            receive(data.hand, data.width, data.height, data.time);
+            busy = false;
+            sendLatest(worker);
+        };
+        worker.postMessage({options, allowGPU});
+    }
+    if (window.Worker && window.OffscreenCanvas && window.createImageBitmap) startWorker(true);
+    else fallback();
 }
 
 async function startCamera() {
@@ -255,12 +532,15 @@ async function startCamera() {
         return;
     }
     endStroke();
-    const active = {};
+    const active = {acceptAfter:0};
     session = active;
     camera.textContent = "关闭摄像头";
     hint.textContent = "等待摄像头授权，仅在本机处理";
     try {
-        const stream = await navigator.mediaDevices.getUserMedia({video:true, audio:false});
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video:{width:{ideal:640}, height:{ideal:480}, frameRate:{ideal:30}, facingMode:"user"},
+            audio:false
+        });
         // 授权或加载期间用户可能已关闭摄像头。
         if (session !== active) {
             for (const track of stream.getTracks()) track.stop();
@@ -275,31 +555,7 @@ async function startCamera() {
         await video.play();
         if (session !== active) return;
         hint.textContent = "正在加载本地手部模型…";
-        const path = "./vendor/mediapipe/";
-        const {FilesetResolver, HandLandmarker} = await import(path + "vision_bundle.mjs");
-        const vision = await FilesetResolver.forVisionTasks(path + "wasm");
-        if (session !== active) return;
-        const model = await HandLandmarker.createFromOptions(vision, {
-            baseOptions:{modelAssetPath:path + "hand_landmarker.task"},
-            runningMode:"VIDEO", numHands:1
-        });
-        if (session !== active) {
-            model.close();
-            return;
-        }
-        active.model = model;
-        function readFrame(timestamp) {
-            if (session !== active) return;
-            try {
-                const result = model.detectForVideo(video, timestamp);
-                trackHand(result.landmarks[0], video.videoWidth, video.videoHeight);
-            } catch {
-                stopCamera("手部识别失败，请用鼠标绘画");
-                return;
-            }
-            active.frame = video.requestVideoFrameCallback(readFrame);
-        }
-        active.frame = video.requestVideoFrameCallback(readFrame);
+        startTracking(active);
     } catch (error) {
         if (session !== active) return;
         if (active.stream) stopCamera("手部模型或预览加载失败，请用鼠标绘画");
@@ -314,11 +570,13 @@ camera.onclick = function() {
 };
 window.addEventListener("pagehide", function() { stopCamera(); });
 document.querySelector("#undo").onclick = function() {
+    if (session) session.acceptAfter = performance.now();
     resetHand();
     strokes.pop();
     refresh();
 };
 document.querySelector("#clear").onclick = function() {
+    if (session) session.acceptAfter = performance.now();
     resetHand();
     strokes.length = 0;
     refresh();

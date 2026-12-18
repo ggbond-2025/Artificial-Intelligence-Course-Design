@@ -26,13 +26,13 @@ async function drawMouse(page, lines) {
 
 // 在 640×480 视频中生成掌宽 80 像素的模拟关键点，调用网页实际的轨迹处理函数。
 function installReplay() {
-    window.frame = function(x, y, ratio, palm = 80) {
+    window.frame = function(x, y, ratio, palm = 80, time) {
         const hand = [];
         hand[5] = {x:0.5, y:0.5};
         hand[17] = {x:0.5+palm/640, y:0.5};
         hand[8] = {x:(560-x*4.8)/640, y:y/100};
         hand[4] = {x:hand[8].x, y:hand[8].y+ratio*palm/480};
-        trackHand(hand, 640, 480);
+        trackHand(hand, 640, 480, time);
     };
     window.replay = function(lines) {
         for (const line of lines) {
@@ -53,6 +53,55 @@ function installReplay() {
     };
 }
 
+async function checkContinuity(page) {
+    const results = await page.evaluate(() => {
+        function run(sequence) {
+            document.querySelector("#clear").click();
+            for (const [time,x,ratio=0.2] of sequence) {
+                if (x == null) trackHand(null,640,480,time);
+                else frame(x,50,ratio,80,time);
+            }
+            return strokes.map(s => s.map(([x]) => Math.round(x)));
+        }
+        const start = [[0,20],[33,20],[66,25]];
+        return {
+            close:run([[0,20,.35],[33,20,.34]]).length,
+            jitter:run([[0,20,.4],[33,20,.32],[66,20,.41]]).length,
+            missing:run([...start,[99],[132],[165,35,.43],[198,40,.35]]).map(s=>s.length),
+            briefOpen:run([...start,[99,28,.61],[132,32,.42]]).map(s=>s.length),
+            stalled:run([...start,[400,28],[433,28]]).length,
+            far:run([...start,[99],[132,80],[165,80]]).length,
+            timeout:run([...start,[99],[320,30],[353,30]]).length,
+            released:run([...start,[99],[132,30,.7],[165,32,.7],[198,35],[231,35]]).length,
+            edge:run([[0,95],[33,95],[66,101],[99,96],[132,94]]).length,
+            fast:run([[0,20],[33,40],[66,70]])[0],
+            shake:run([[0,20],[33,20],[66,20.5]])[0].at(-1)
+        };
+    });
+    console.log("连续性回放", results);
+    assert.equal(results.close,1);
+    assert.equal(results.jitter,0);
+    assert.deepEqual(results.missing,[4]);
+    assert.deepEqual(results.briefOpen,[3]);
+    assert.equal(results.stalled,2);
+    assert.equal(results.far,2);
+    assert.equal(results.timeout,2);
+    assert.equal(results.released,2);
+    assert.equal(results.edge,1);
+    assert.equal(results.fast[0],112);
+    assert.ok(results.fast.at(-1)>370);
+    assert.ok(results.shake<114);
+    await page.click("#clear");
+    await page.evaluate(() => {
+        frame(20,40,.2);
+        frame(20,40,.2);
+        trackHand(null,640,480);
+    });
+    assert.ok(await page.evaluate(() => drawing));
+    await page.waitForFunction(() => !drawing && cursor.hidden, null, {timeout:1500});
+    await page.click("#clear");
+}
+
 async function checkGestures(page) {
     assert.equal(await page.locator("#camera").count(), 1);
     assert.equal(await page.evaluate(() => isDrawing(0.2, false)), true);
@@ -60,6 +109,7 @@ async function checkGestures(page) {
     assert.equal(await page.evaluate(() => isDrawing(0.4, false)), false);
     assert.equal(await page.evaluate(() => isDrawing(0.6, true)), false);
     await page.evaluate(installReplay);
+    await checkContinuity(page);
     await page.evaluate(() => {
         session = {};
         frame(15,40,0.7);
@@ -123,7 +173,7 @@ async function checkPictures(page, mode) {
 }
 
 async function test() {
-    const browser = await chromium.launch({channel:"chrome"});
+    const browser = await chromium.launch({channel:process.env.BROWSER || "chrome", chromiumSandbox:true});
     try {
         const page = await browser.newPage();
         const errors = [];

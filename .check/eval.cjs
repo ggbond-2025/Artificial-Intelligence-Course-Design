@@ -11,7 +11,7 @@ async function evaluateModel() {
     const log = fs.readFileSync("train.log", "utf8");
     const model = JSON.parse(fs.readFileSync("model.json", "utf8"));
     assert.deepEqual(model.map(layer => layer.length), [72,8,1152,16,784*30,30]);
-    const browser = await chromium.launch({channel:"chrome"});
+    const browser = await chromium.launch({channel:process.env.BROWSER || "chrome", chromiumSandbox:true});
     try {
         const page = await browser.newPage();
         await page.goto(pathToFileURL("你画我猜.html").href);
@@ -45,7 +45,7 @@ async function evaluateModel() {
             total += first;
             total3 += three;
         }
-        console.log("Chrome Top1", total, "Top3", total3, "/ 15000");
+        console.log("Top1", total, "Top3", total3, "/ 15000");
         assert.ok(log.includes("Top1 " + total + " Top3 " + total3 + " / 15000"));
     } finally {
         await browser.close();
